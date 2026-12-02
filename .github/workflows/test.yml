@@ -1,0 +1,25 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # @types/node 22 in package.json: the Node line the types describe
+          node-version: "22"
+          cache: npm
+      # the dev dependencies as package-lock.json pins them (typescript, @types/node)
+      - run: npm ci
+      # the package's own build (tsc -p tsconfig.json, strict, declarations)
+      - run: npm run build
+      # tsc over the sources, the tests and the README's examples, then every unit test against the fake redu
+      - run: npm test

@@ -1,0 +1,47 @@
+{
+  "name": "@redu-cloud/sandbox-sdk",
+  "version": "0.1.0",
+  "description": "TypeScript client for the redu.cloud sandboxes API.",
+  "license": "Apache-2.0",
+  "homepage": "https://redu.cloud",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/redu-cloud/redu-sandbox-sdk-ts.git"
+  },
+  "bugs": {
+    "url": "https://github.com/redu-cloud/redu-sandbox-sdk-ts/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "tsc -p tsconfig.json",
+    "prepare": "tsc -p tsconfig.json",
+    "build:test": "tsc -p tsconfig.test.json",
+    "test": "npm run build:test && node --test --test-concurrency=1 build/test/*.test.js",
+    "prepublishOnly": "npm run clean && npm run build && npm test",
+    "live": "npm run build && node scripts/live.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.4",
+    "typescript": "6.0.3"
+  }
+}
