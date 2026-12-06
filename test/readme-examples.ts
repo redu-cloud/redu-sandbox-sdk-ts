@@ -15,6 +15,39 @@ export async function quickStart(): Promise<void> {
     }
 }
 
+/** The README's quick start (the reference's own examples follow). */
+export async function readmeQuickStart(): Promise<void> {
+    const redu = new Redu();   // reads REDU_API_KEY
+
+    const sandbox = await redu.sandboxes.create({
+        template: "ubuntu-node",
+        exec: { command: "node -v" },   // its first command, in the same call
+    });
+    console.log(sandbox.exec?.stdout);
+
+    try {
+        const result = await redu.sandboxes.exec(sandbox.id, { command: "echo hello" });
+        console.log(result.exit_code, result.stdout);
+
+        await redu.sandboxes.writeFile(sandbox.id, "/tmp/note.txt", "hi");
+        console.log(new TextDecoder().decode(await redu.sandboxes.readFile(sandbox.id, "/tmp/note.txt")));
+    } finally {
+        await redu.sandboxes.delete(sandbox.id);
+    }
+}
+
+/** The README's options. */
+export function readmeOptions(apiKey: string, baseUrl: string): Redu {
+    return new Redu({
+        apiKey,                    // default: REDU_API_KEY
+        baseUrl,                   // default: REDU_API_BASE, else https://console.redu.cloud
+        requestTimeoutMs: 120000,
+        maxRateLimitRetries: 2,
+        direct: true,              // direct commands (Node)
+        keepWarmMs: 0,             // keep the API connection open this long after each request (Node, at most 30 min)
+    });
+}
+
 export async function create(redu: Redu): Promise<Sandbox> {
     return redu.sandboxes.create({
         template: "ubuntu-node",

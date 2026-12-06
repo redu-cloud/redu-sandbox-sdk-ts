@@ -11,7 +11,7 @@ import { resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dirname ?? new URL(".", import.meta.url).pathname, "..", "..");
 const read = (file: string) => readFileSync(resolve(ROOT, file), "utf8");
-const FILES = ["README.md", "src/sandboxes.ts", "src/types.ts", "src/direct.ts", "src/index.ts"];
+const FILES = ["README.md", "docs/reference.md", "src/sandboxes.ts", "src/types.ts", "src/direct.ts", "src/index.ts"];
 /** The words that said a paused or suspended sandbox is billed for its memory, or not at all for it. */
 const WRONG = [/billed for (its|that) memory/i, /billed for memory/i, /no memory charge/i, /not billed for memory/i, /closes one after 120 s/];
 /** A doc comment's text on one line. */
@@ -45,8 +45,8 @@ test("the direct endpoint's idle limit is stated as it is: 30 s", () => {
     assert.match(flat(read("src/direct.ts")), /closes a connection idle for 30 s/);
 });
 
-test("a pause made at the sandbox's endpoint is said to read running in get(), list() and the console (README and pause())", () => {
-    const readme = flat(read("README.md"));
+test("a pause made at the sandbox's endpoint is said to read running in get(), list() and the console (the reference and pause())", () => {
+    const readme = flat(read("docs/reference.md"));
     assert.match(readme, /It still reads `running` in `get\(\)`, `list\(\)` and the console/);
     assert.match(flat(read("src/sandboxes.ts")), /the sandbox still reads `running` in get\(\) and list\(\) until it is resumed or paused through the API/);
 });

@@ -307,7 +307,7 @@ describe("snapshots", () => {
         assert.match("list your snapshots (listSnapshots) before you take another", LIST_FIRST);
         assert.doesNotMatch("it is never listed (listSnapshots cannot show it). Wait before you take another", LIST_FIRST);
         for (const [file, mark] of [
-            ["README.md", "| `503 snapshot_outcome_unknown` |"],
+            ["docs/reference.md", "| `503 snapshot_outcome_unknown` |"],
             ["src/sandboxes.ts", "503 snapshot_outcome_unknown:"],
             ["src/errors.ts", "snapshot_outcome_unknown: the take"],
         ] as const) {
