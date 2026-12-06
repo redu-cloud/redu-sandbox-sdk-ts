@@ -1,4 +1,5 @@
 import { Transport, resolveOptions, type ClientOptions } from "./http.js";
+import { DirectCommands } from "./direct.js";
 import { Sandboxes } from "./sandboxes.js";
 import type { SandboxesCapability } from "./types.js";
 
@@ -13,10 +14,23 @@ import type { SandboxesCapability } from "./types.js";
 export class Redu {
     readonly sandboxes: Sandboxes;
     private readonly t: Transport;
+    private readonly direct: DirectCommands;
 
     constructor(options: ClientOptions = {}) {
         this.t = new Transport(resolveOptions(options));
-        this.sandboxes = new Sandboxes(this.t);
+        this.direct = new DirectCommands(this.t.o.direct, this.t.o.requestTimeoutMs);
+        this.sandboxes = new Sandboxes(this.t, this.direct);
+        // the first connection to the API opened now, not on the first request (Node's own client only)
+        if (this.t.o.warmup) this.t.o.node?.warm(this.t.o.baseUrl, this.t.o.userAgent);
+    }
+
+    /**
+     * Closes the connections this client keeps open, to the API and to sandboxes' direct endpoints. Optional: a kept
+     * connection never keeps the process running. The client opens new ones if it is used again.
+     */
+    close(): void {
+        this.t.o.node?.close();
+        this.direct.close();
     }
 
     /** The base URL this client calls. */
@@ -59,6 +73,8 @@ export type {
 export { RedusError, ReduError, isRedusError, STATUS_CODE_NAMES, codeForStatus } from "./errors.js";
 export type { Ran, KnownErrorCode, ClientErrorCode, RedusErrorInit } from "./errors.js";
 export { DEFAULT_BASE_URL, SDK_VERSION } from "./http.js";
+export { DIRECT_CONNECT_TIMEOUT_MS, DIRECT_ANSWER_MARGIN_MS } from "./direct.js";
+export type { DirectEndpoint } from "./direct.js";
 export type { ClientOptions, FetchLike, TokenSource } from "./http.js";
 export type * from "./types.js";
 export default Redu;

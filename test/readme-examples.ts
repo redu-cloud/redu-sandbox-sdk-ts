@@ -26,6 +26,23 @@ export async function create(redu: Redu): Promise<Sandbox> {
     });
 }
 
+export async function createWithExec(redu: Redu): Promise<void> {
+    const sandbox = await redu.sandboxes.create({
+        template: "ubuntu-node",
+        exec: { command: "node -v" },   // exec()'s body: argv or command, env, cwd, stdin, timeout_ms
+    });
+    if (sandbox.exec) {
+        console.log(sandbox.exec.exit_code, sandbox.exec.stdout);   // it ran to its end
+    } else if (sandbox.execError?.ran === "no") {
+        // nothing ran (exec_not_started, sandbox_busy, sandbox_not_running, denied_by_sandbox_rules): the sandbox was made,
+        // so run the command in it, never create it again
+        await redu.sandboxes.exec(sandbox.id, { command: "node -v" });
+    } else if (sandbox.execError) {
+        // ran "yes" or "unknown": check the command's effects with another command before running it again
+        console.log(sandbox.execError.code, sandbox.execError.hint);
+    }
+}
+
 export async function createNoWait(redu: Redu): Promise<Sandbox | PendingRequest> {
     return redu.sandboxes.create({ template: "ubuntu-node" }, { wait: false });
 }

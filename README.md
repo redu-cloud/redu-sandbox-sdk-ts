@@ -51,7 +51,7 @@ Give one of them. With neither, the client reads `REDU_API_KEY` from the environ
 | `templates()` | `GET /v1/sandboxes/templates` | `Template[]` (name, vcpus, memory_mb, disk_gb) |
 | `list()` | `GET /v1/sandboxes` | your live sandboxes |
 | `get(id)` | `GET /v1/sandboxes/{id}` | one sandbox |
-| `create(input, opts?)` | `POST /v1/sandboxes` | the sandbox once it is running |
+| `create(input, opts?)` | `POST /v1/sandboxes` | the sandbox once it is running, with its first command's `exec` or `execError` when it carried one |
 | `exec(id, input, opts?)` | `POST /v1/sandboxes/{id}/exec` | exit code, stdout, stderr |
 | `delete(id, opts?)` | `DELETE /v1/sandboxes/{id}` | resolves once it is gone |
 | `addPublicName(id, { port, domain? }, opts?)` | `POST /v1/sandboxes/{id}/dns` | `{ id, domain, port, url }` once it serves |
@@ -73,7 +73,7 @@ Give one of them. With neither, the client reads `REDU_API_KEY` from the environ
 | `addSshKey(id, key, opts?)`, `removeSshKey(id, fingerprint, opts?)`, `removeAllSshKeys(id, opts?)` | `POST`, `DELETE /v1/sandboxes/{id}/ssh/keys` | the sandbox's SSH after the change |
 | `openSsh(id, { idle_timeout_s? }, opts?)` | `POST /v1/sandboxes/{id}/ssh` | one connection: `{ url, token, known_hosts, ssh, ... }` |
 | `extend(id, timeoutS, opts?)` | `POST /v1/sandboxes/{id}/extend` | the sandbox with its new `expires_at` (null: no end) |
-| `pause(id, opts?)`, `resume(id, opts?)`, `suspend(id, opts?)` | `POST /v1/sandboxes/{id}/pause`, `/resume`, `/suspend` | `{ id, action, status, already?, from?, expires_at }` |
+| `pause(id, opts?)`, `resume(id, opts?)`, `suspend(id, opts?)` | `POST /v1/sandboxes/{id}/pause`, `/resume`, `/suspend` (pause and resume at the sandbox's endpoint first when it may: Direct pause and resume) | `{ id, action, status, already?, from?, expires_at, via? }` |
 | `readFile(id, path)` | `GET /v1/sandboxes/{id}/files?path=` | the bytes of a file of at most 8 MiB |
 | `readFileRange(id, path, offset?, length?)` | the same, with a `Range` | one part: `{ data, offset, next, size }` |
 | `readFileRanges(id, path, opts?)`, `readLargeFile(id, path, opts?)` | the same, part after part | each part as it comes, or the whole file |
@@ -111,7 +111,8 @@ built from images, secrets, SSH and the terminal over the platform's websocket n
 API from before answers their routes `404 not_found` and refuses `idle_pause_s` or `secrets` in a create
 (`400 validation_error`). Sandboxes with no end (`timeout_s: 0`), a create's `free`, and the limits' `no_end`,
 `max_lifetime_s` and `free_sandbox` need the API version of 1 Dec 2026; an API from before refuses `timeout_s: 0` and
-`free` (`400 validation_error`) and leaves the new fields out.
+`free` (`400 validation_error`) and leaves the new fields out. A create's first command (`exec`) needs the API version of
+3 Dec 2026; an API from before refuses the field (`400 validation_error`).
 
 ### create
 
@@ -191,6 +192,46 @@ console.log(withData.volumes);   // [{ volume_id, mount_path: "/work", status: "
 | `502 volume_attach_failed` | they could not be attached: no sandbox was made, and the volumes stay available |
 
 In each of them nothing was made.
+
+#### First command (`exec`)
+
+A create can carry the sandbox's first command, so an agent's start (a create and its first command) is one call.
+`exec` takes exec()'s body and rules (exactly one of `argv` and `command`; `env`, `cwd`, `stdin`, `timeout_ms` 1000 to
+30000), checked as exec() checks it before anything is sent. redu runs it once the sandbox is made, from a template or a
+snapshot, and the sandbox it answers carries what became of it:
+
+- `sandbox.exec`: the command's result, the `ExecResult` exec() resolves with (`exit_code`, `signal`, `stdout`,
+  `stderr`, `stdout_truncated`, `stderr_truncated`, `duration_ms`), when it ran to its end. A non-zero `exit_code` is a
+  result, as with exec().
+- `sandbox.execError`: when it did not run, or its result is not known, the `RedusError` exec() would throw for it,
+  **given on the sandbox instead of thrown**: the sandbox was made, and a thrown create would lose it. redu's `code`,
+  `message` and `hint`, and `ran` as on exec()'s errors. Its `status` is the create's (201) and it has no
+  `idempotencyKey`.
+
+```ts
+const sandbox = await redu.sandboxes.create({ template: "ubuntu-node", exec: { command: "node -v" } });
+if (sandbox.exec) {
+    console.log(sandbox.exec.exit_code, sandbox.exec.stdout);
+} else if (sandbox.execError?.ran === "no") {
+    await redu.sandboxes.exec(sandbox.id, { command: "node -v" });   // nothing ran: run it in the sandbox that was made
+}
+```
+
+| `execError.code` | `ran` | What to do |
+|---|---|---|
+| `exec_not_started`, `sandbox_not_running`, `sandbox_busy`, `denied_by_sandbox_rules` | `no` | nothing ran: run it with exec() once the hint's reason is gone |
+| `exec_result_lost` | `yes` | it ran and its result was lost: check its effects before running it again |
+| `exec_outcome_unknown`, any other code, `unexpected_answer` (an answer that says nothing of it) | `unknown` | it may have run, or may still be running: check its effects first |
+
+In every case the sandbox exists: never create it again for its command (that makes a second sandbox). The client never
+runs the command again by itself. A create answered 202 runs its command once the sandbox is made, and the request's
+read carries the same `exec` or `execError` (waitForRequest and getRequest give them as create does). A repeated
+`idempotencyKey` replays the first answer, the command's outcome included, and runs nothing.
+
+An API key needs `sandbox:exec` (or `sandbox:*`) beside its create scope for a create with `exec`: without it the whole
+create is refused, `403 insufficient_scope` (thrown, `details.required_scope` is `sandbox:exec`), and nothing is made.
+The whole create body is at most 100 KB: send a larger command (a long `stdin`, many long arguments) with exec(), which
+takes up to 1 MB.
 
 ### Egress rules
 
@@ -299,6 +340,54 @@ At most `maxAttempts` requests (default 4) are sent per call. Every exec error c
 you know whether running it again is safe and under which key it was tried. To repeat a command yourself after a
 `ran: "unknown"`, call `exec` again with the same input and `{ idempotencyKey: err.idempotencyKey }`.
 
+A sandbox's first command can also come with its create (`exec` in create: see "First command"): its result is then
+`sandbox.exec`, and a failure the same `RedusError` with `ran`, given as `sandbox.execError` instead of thrown.
+
+### Direct commands
+
+A sandbox this client creates on one of your private networks (`network_id`) can take its commands straight from your
+other sandboxes on that network, without the API: its create answers `direct: { address, token }` (in that answer
+only, and only to an API key with `sandbox:exec` or `sandbox:*`; never to a signed-in session's `token`), and `exec`
+then sends the command to `http://{address}/exec` with the token, in Node, on a kept connection. The result
+is the same, with `direct: true` (and `idempotency_key: ""`: the sandbox's endpoint takes no key). Such a command has no
+audit row of the platform's, no rate limit and no key scope check; the sandbox's own audit log keeps it.
+
+The token is a credential: the client keeps it in memory only, never logs it and never sends it to the API, and leaves
+`sandbox.direct` as a property that is not enumerable (JSON, a spread and `console.log` leave it out).
+
+| At the sandbox's endpoint | What the client does |
+|---|---|
+| 200 | returns the result |
+| no connection (refused, unreachable, or none within 300 ms): nothing was sent | sends this command to the API, and tries the endpoint again on a later command after 1 s, then 2 s, 4 s and so on up to 30 s; a command that reaches it resets that |
+| 409 (the sandbox paused, asleep with no way to wake it from there, not running or suspended), 429, 5xx: nothing ran | sends this command to the API, and tries the endpoint again on the next one |
+| 401 (a wrong, replaced or revoked token), or anything else unexpected: nothing ran | sends the command to the API, and the sandbox's next commands too |
+| 400 `invalid_request`, 403 `denied_by_rule` | throws (`ran: "no"`), as the API would |
+| the connection breaks after the command was sent, or no answer within its timeout and 15 s | throws `network_error` with `ran: "unknown"`, never sends it to the API (it would run twice); the sandbox's next commands go to the API |
+
+A command with your own `idempotencyKey` goes to the API, the only place a key is kept. `direct: false`, or
+`REDU_DIRECT=0` in the environment, sends every command through the API.
+
+#### Direct pause and resume
+
+When the create's `direct.ops` holds `"pause"` or `"resume"` (an API key with `sandbox:pause` or `sandbox:resume`, or
+`sandbox:*`), `pause()` and `resume()` go to `http://{address}/pause` or `/resume` first, with the same token and no
+body: a few milliseconds instead of a round trip through the API. The sandbox applies the same account checks as the
+API, so the call answers there only while they pass; anything else is simply sent to the API, which runs every check.
+
+| At the sandbox's endpoint | What the client does |
+|---|---|
+| 200 | returns the API's result (`id`, `action`, `status`, `already?`, `expires_at` as the client last saw it) with `via: "direct"` |
+| no connection within 300 ms, no answer within 2 s, a broken connection, or any refusal (403, 409, 429, 5xx) | sends the same call to the API (a pause or a resume is safe to repeat) |
+| 401 | sends it to the API, and stops using the endpoint for that sandbox |
+| 404 (an endpoint from before pause and resume) | sends it to the API, and sends that sandbox's pauses and resumes to the API from then on; its commands keep going direct |
+
+A sandbox paused this way is resumed directly, or through the API; one paused through the API is resumed only there.
+It still reads `running` in `get()`, `list()` and the console, as a sandbox asleep after `idle_pause_s` does, until it
+is resumed, or paused through the API: keep the result of `pause()` (`status: "paused"`) if you need to know.
+A paused or asleep sandbox answers a direct command 409 when it may not be woken from there: the client sends that
+command to the API and keeps the endpoint. Idle connections to an endpoint are closed after 25 s (the endpoint closes
+them at 30 s).
+
 ### Public names
 
 A sandbox made with `public: true` can have one public https name per port. The program must listen on
@@ -393,8 +482,8 @@ In each of them nothing was made or changed.
 ### Pause, suspend, resume
 
 ```ts
-await redu.sandboxes.pause(sandbox.id);     // CPUs stop, memory kept: billed for memory, never CPU; no commands
-await redu.sandboxes.suspend(sandbox.id);   // memory and disk saved, memory freed: no memory charge
+await redu.sandboxes.pause(sandbox.id);     // CPUs stop, memory kept: storage rate only, never CPU; no commands
+await redu.sandboxes.suspend(sandbox.id);   // memory and disk saved, memory freed: storage rate only
 const r = await redu.sandboxes.resume(sandbox.id);
 console.log(r.status, r.from);              // "running", "disk" after a suspend
 ```
@@ -589,15 +678,15 @@ const after = await redu.sandboxes.setLifecycle(sandbox.id, { idle_pause_s: 300,
 console.log(after.changed);   // { idle_pause_s: { from, to }, max_spend: { from, to }, expires_at: { from, to, capped, extended } }
 ```
 
-`idle_pause_s` (0 to 86400 seconds; 0 never pauses it) also goes in a create or a fork: the sandbox is paused after
-that long without activity, billed for its memory only, and resumes on its next command. In `setLifecycle` a field left
-out stays as it is: `timeout_s` works as extend does (60 up to `max_lifetime_s`; no end is asked of extend, and a
-sandbox with no end keeps it), `max_spend` must be above what it has cost so far (`null` removes the cap;
-`409 max_spend_below_spend`). `expires_at` and `max_expires_at` are null for a sandbox with no end. One change of a
-sandbox's lifecycle runs at a time (`409 lifecycle_busy`). A change that failed after its idle pause or its cap was
-applied says so in the error's `details.applied`; sending the same change again is safe. The free sandbox costs
-nothing, so it takes no `max_spend` (`403 free_sandbox_options`, `null` included), and it lives at most 30 days after
-its create (a `timeout_s` above 2592000 for it is a `400 validation_error` on `timeout_s`).
+`idle_pause_s` (0 to 86400 seconds; 0 never pauses it) also goes in a create or a fork: the sandbox is paused after that
+long without activity, costs storage only while paused (its memory at the storage rate), and resumes on its next
+command. In `setLifecycle` a field left out stays as it is: `timeout_s` works as extend does (60 up to `max_lifetime_s`;
+no end is asked of extend, and a sandbox with no end keeps it), `max_spend` must be above what it has cost so far
+(`null` removes the cap; `409 max_spend_below_spend`). `expires_at` and `max_expires_at` are null for a sandbox with no
+end. One change of a sandbox's lifecycle runs at a time (`409 lifecycle_busy`). A change that failed after its idle
+pause or its cap was applied says so in the error's `details.applied`; sending the same change again is safe. The free
+sandbox costs nothing, so it takes no `max_spend` (`403 free_sandbox_options`, `null` included), and it lives at most 30
+days after its create (a `timeout_s` above 2592000 for it is a `400 validation_error` on `timeout_s`).
 
 ### Limits and ended sandboxes
 
@@ -754,13 +843,20 @@ redu's rate limits answer before any route runs, so nothing was done.
 ```ts
 new Redu({
     apiKey, token, baseUrl,
-    fetch,                    // any fetch; default the global one
+    fetch,                    // any fetch; default: Node's own node:https with kept connections in Node, else the global fetch
+    direct: true,             // direct commands (above); false or REDU_DIRECT=0: every command through the API
+    warmup: true,             // in Node, open the API connection now (one GET /health); false or REDU_WARMUP=0: on first use
     requestTimeoutMs: 120000, // one HTTP request; redu holds a sandbox request up to about 40 s
     pollIntervalMs: 5000,     // between reads of a request that answered 202
     maxRateLimitRetries: 2,
     userAgent: "my-agent/1.0",
 });
 ```
+
+In Node the client talks to the API through `node:https` with kept-alive connections (measured from inside a sandbox, a
+small request answered 1.5 to 3 ms sooner than through `fetch`), keeps an idle connection 30 s, and opens its first one
+when it is made, so the first request does not pay for it. `redu.close()` closes the connections it keeps (optional: a
+kept connection never keeps the process running).
 
 redu holds a read of a request that answered 202 for up to 10 s while it runs, so such a read is never cut before 60 s
 (`REQUEST_READ_MIN_TIMEOUT_MS`), whatever `requestTimeoutMs` says, and the time it took counts toward

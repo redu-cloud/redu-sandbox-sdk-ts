@@ -1,4 +1,5 @@
 import { RedusError, codeForStatus } from "./errors.js";
+import { KEEP_WARM_MAX_MS, NodeClient, isNode } from "./nodeHttp.js";
 
 /**
  * The part of `fetch` this client uses, so that any fetch works (Node 18+'s global one, undici's, a test's). Nothing
@@ -32,8 +33,32 @@ export interface ClientOptions {
     token?: TokenSource;
     /** Where the API is. Default: REDU_API_BASE from the environment, else https://console.redu.cloud. */
     baseUrl?: string;
-    /** The fetch to use. Default: the global fetch (Node 18+). */
+    /**
+     * The fetch to use. Default: in Node, Node's own node:https (node:http for an http:// base) with kept-alive
+     * connections, which answers a small request about 1.5 to 3 ms sooner than fetch does (measured from inside a
+     * sandbox, 2 Dec 2026); elsewhere the global fetch.
+     */
     fetch?: FetchLike;
+    /**
+     * Direct commands (Node only): exec() sends a command straight to a sandbox this client created on one of your
+     * private networks, at the endpoint its create answered (`direct`), instead of through the API; anything that ran
+     * nothing there goes to the API instead (see direct.ts). Default true; false, or REDU_DIRECT=0 in the environment,
+     * sends every command through the API.
+     */
+    direct?: boolean;
+    /**
+     * Opens the connection to the API when the client is made (Node, without options.fetch): one GET /health, its answer
+     * ignored, so the first request finds a kept connection instead of opening one (37 to 41 ms from inside a sandbox).
+     * Default true; false, or REDU_WARMUP=0 in the environment, opens it with the first request.
+     */
+    warmup?: boolean;
+    /**
+     * Keeps the API connection open this long after each request, in ms (Node, without options.fetch): one GET /health
+     * after every 60 s with no request, its answer ignored, so an agent that is quiet for minutes between calls does not
+     * pay a new connection on its next one (70 to 111 ms more from inside a sandbox after more than 75 quiet seconds).
+     * Default 0 (off); REDU_KEEP_WARM_MS in the environment sets it when this is not given; at most 30 minutes.
+     */
+    keepWarmMs?: number;
     /**
      * How long one HTTP request may take before it is cut, in ms. Default 120000: redu holds a sandbox request up to
      * about 40 s before it answers 202, and this leaves room for that.
@@ -59,6 +84,14 @@ export interface ClientOptions {
 export interface ResolvedOptions {
     baseUrl: string;
     fetch: FetchLike;
+    /** Node's own client when it is the one in use (no options.fetch, in Node): its connections, and its warm-up. */
+    node: NodeClient | null;
+    /** Whether exec() may send a command straight to a sandbox's endpoint (options.direct, REDU_DIRECT). */
+    direct: boolean;
+    /** Whether the client opens its API connection when it is made (options.warmup, REDU_WARMUP). */
+    warmup: boolean;
+    /** How long the connection is kept open after each request, in ms (options.keepWarmMs, REDU_KEEP_WARM_MS); 0: off. */
+    keepWarmMs: number;
     requestTimeoutMs: number;
     pollIntervalMs: number;
     maxRateLimitRetries: number;
@@ -66,7 +99,7 @@ export interface ResolvedOptions {
     credential: { kind: "apiKey"; apiKey: string } | { kind: "token"; token: TokenSource };
 }
 
-export const SDK_VERSION = "0.1.0";
+export const SDK_VERSION = "0.2.0";
 export const DEFAULT_BASE_URL = "https://console.redu.cloud";
 
 /** The longest Retry-After this client waits out by itself, in seconds; a longer one is thrown to the caller. */
@@ -76,6 +109,18 @@ function env(name: string): string | undefined {
     const p = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
     const v = p?.env?.[name];
     return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
+/** Whether an environment switch says off: 0, false, off or no (any case). */
+function envOff(name: string): boolean {
+    const v = (env(name) ?? "").trim().toLowerCase();
+    return v === "0" || v === "false" || v === "off" || v === "no";
+}
+
+/** REDU_KEEP_WARM_MS: a number of ms above 0, else 0 (off). */
+function envKeepWarmMs(): number {
+    const v = Number(env("REDU_KEEP_WARM_MS"));
+    return Number.isFinite(v) && v > 0 ? v : 0;
 }
 
 export function resolveOptions(o: ClientOptions = {}): ResolvedOptions {
@@ -95,7 +140,11 @@ export function resolveOptions(o: ClientOptions = {}): ResolvedOptions {
         }
         credential = { kind: "apiKey", apiKey };
     }
-    const f = o.fetch ?? (globalThis as { fetch?: FetchLike }).fetch;
+    if (o.direct !== undefined && typeof o.direct !== "boolean") throw new TypeError("direct must be true or false.");
+    if (o.warmup !== undefined && typeof o.warmup !== "boolean") throw new TypeError("warmup must be true or false.");
+    // In Node, Node's own client unless a fetch is given; elsewhere the global fetch
+    const node = o.fetch === undefined && isNode() ? new NodeClient() : null;
+    const f = o.fetch ?? node?.fetch ?? (globalThis as { fetch?: FetchLike }).fetch;
     if (typeof f !== "function") throw new TypeError("No fetch available: use Node 18 or later, or pass options.fetch.");
     const positive = (v: number | undefined, d: number, what: string): number => {
         if (v === undefined) return d;
@@ -105,6 +154,10 @@ export function resolveOptions(o: ClientOptions = {}): ResolvedOptions {
     return {
         baseUrl: (o.baseUrl ?? env("REDU_API_BASE") ?? DEFAULT_BASE_URL).replace(/\/+$/, ""),
         fetch: f,
+        node,
+        direct: (o.direct ?? true) && !envOff("REDU_DIRECT"),
+        warmup: (o.warmup ?? true) && !envOff("REDU_WARMUP"),
+        keepWarmMs: Math.min(KEEP_WARM_MAX_MS, positive(o.keepWarmMs, envKeepWarmMs(), "keepWarmMs")),
         requestTimeoutMs: positive(o.requestTimeoutMs, 120_000, "requestTimeoutMs"),
         pollIntervalMs: positive(o.pollIntervalMs, 5_000, "pollIntervalMs"),
         maxRateLimitRetries: positive(o.maxRateLimitRetries, 2, "maxRateLimitRetries"),
@@ -275,6 +328,7 @@ export class Transport {
             return { status: res.status, body: parsed.value, headers: res.headers, ...(opts.text ? { text } : {}) };
         } finally {
             clearTimeout(timer);
+            if (this.o.keepWarmMs > 0) this.o.node?.keepWarm(this.o.baseUrl, this.o.userAgent, this.o.keepWarmMs);
         }
     }
 

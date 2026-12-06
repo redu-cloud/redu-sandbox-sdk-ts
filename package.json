@@ -1,6 +1,6 @@
 {
   "name": "@redu-cloud/sandbox-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "TypeScript client for the redu.cloud sandboxes API.",
   "license": "Apache-2.0",
   "homepage": "https://redu.cloud",

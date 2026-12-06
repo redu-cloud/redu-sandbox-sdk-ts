@@ -570,6 +570,13 @@ export class FakeRedu {
     nextCreateFailure: Answer | null = null;
     /** The steps of the next command runs, one list per run started; a run with no list answers one result. */
     readonly execPlans: ExecStep[][] = [];
+    /**
+     * What the next create's first command answers (create's exec): a result (merged over a default one), one of the
+     * exec route's answers as its error, or "missing" (a 201 without exec). null: the default result.
+     */
+    nextCreateExec: { result: Partial<ExecResultShape> } | { answer: Answer } | "missing" | null = null;
+    /** How many creates carried a first command that was run. */
+    createExecsRun = 0;
     runsStarted = 0;
     /** How many reads the next extend, or pause, suspend or resume, stays running for. */
     pendingState = { extend: 0, state: 0, termOpen: 0, termClose: 0 };
@@ -654,6 +661,13 @@ export class FakeRedu {
     resizeRange: FakeResizeRange | null = null;
     /** How long a read of a request still running is held before its 202 (the API's wait: up to 10 s). */
     requestHoldMs = 0;
+    /**
+     * Direct commands: the endpoint a create's 201 answers for the sandbox it made (redu answers `direct` only from a
+     * direct create, to a caller that may run commands); null: none, as the API answers without SANDBOX_DIRECT_PORT.
+     */
+    directFor: ((sandboxId: string) => { address: string; token: string; ops?: string[] } | null) | null = null;
+    /** How many GET /health the fake answered (the client's warm-up); they are not in `seen`. */
+    health = 0;
     /** How many held reads the client cut before their answer (its request timeout ran out while redu still held them). */
     cutReads = 0;
     // -- lifecycle, limits, ended sandboxes, template builds, secrets, SSH, sessions through the platform --
@@ -716,6 +730,9 @@ export class FakeRedu {
         this.accounts.set("key-other", { project: "proj-b", sub: "aaaaaaaa-0000-4000-8000-000000000002", allowed: true, scopes: ["sandbox:*"] });
         this.accounts.set("key-star", { project: "proj-a", sub: "aaaaaaaa-0000-4000-8000-000000000001", allowed: true, scopes: ["*"] });
         this.accounts.set("key-closed", { project: "proj-c", sub: "aaaaaaaa-0000-4000-8000-000000000003", allowed: false, scopes: ["sandbox:*"] });
+        // keys granted one route's scope each: a create alone, and a create with its commands
+        this.accounts.set("key-create", { project: "proj-a", sub: "aaaaaaaa-0000-4000-8000-000000000001", allowed: true, scopes: ["sandbox:create"] });
+        this.accounts.set("key-create-exec", { project: "proj-a", sub: "aaaaaaaa-0000-4000-8000-000000000001", allowed: true, scopes: ["sandbox:create", "sandbox:exec", "sandbox:request"] });
         this.tokens.set("session-token", { project: "proj-a", sub: "aaaaaaaa-0000-4000-8000-000000000001", allowed: true });
     }
 
@@ -817,6 +834,14 @@ export class FakeRedu {
         if (raw.length > 0 && !octet) {
             try { body = JSON.parse(raw); } catch { badJson = true; }
         }
+        // GET /health: the API's own, with no credential (the client's warm-up opens its connection with it). Not a
+        // sandbox route, so not in `seen`.
+        if (method === "GET" && path === "/health") {
+            this.health += 1;
+            res.setHeader("content-type", "application/json; charset=utf-8");
+            res.end(JSON.stringify({ status: "ok" }));
+            return;
+        }
         this.seen.push({ method, path, headers: req.headers, body, raw: rawBuf, query: url.searchParams, at: Date.now() });
 
         const inj = this.injections.find((i) => (i.method === undefined || i.method === method) && (i.path === undefined || i.path.test(path)) && (i.times ?? 1) > 0);
@@ -877,12 +902,15 @@ export class FakeRedu {
             // 401 "Invalid API Key", with the 401's code from the error envelope
             if (!who) return send(401, { error: { code: "unauthorized", message: "Invalid API Key" } });
             const scopes = who.scopes ?? ["*"];
-            // the sandbox rows are explicitScope
-            if (!scopes.includes("sandbox:*")) {
+            // the sandbox rows are explicitScope: sandbox:* or the route's own sandbox:<action> (modelled for the create,
+            // a command and a request's read; every other route here asks sandbox:*)
+            const own = ownScopeOf(method, path);
+            if (!scopes.includes("sandbox:*") && !(own && scopes.includes(own))) {
+                const named = own ?? "sandbox:list";
                 return send(403, { error: {
-                    code: "insufficient_scope", message: "This API key lacks the 'sandbox:list' scope required for this request.",
-                    required_scope: "sandbox:list", granted_scopes: scopes,
-                    hint: "Sandboxes are a preview open to some accounts only, and need a key granted 'sandbox:list' or 'sandbox:*': a full-access '*' key does not include them.",
+                    code: "insufficient_scope", message: `This API key lacks the '${named}' scope required for this request.`,
+                    required_scope: named, granted_scopes: scopes,
+                    hint: `Sandboxes are a preview open to some accounts only, and need a key granted '${named}' or 'sandbox:*': a full-access '*' key does not include them.`,
                 } });
             }
         } else {
@@ -907,6 +935,7 @@ export class FakeRedu {
         const range = req.headers.range;
         const ctx: Ctx = {
             who, body, send, sendText, answer, sendBytes, raw: rawBuf, query: url.searchParams, range: typeof range === "string" ? range : null,
+            scopes: typeof key === "string" ? (who.scopes ?? ["*"]) : null,
             idempotencyKey: typeof hdrKey === "string" && hdrKey.length > 0 ? hdrKey : null,
             gone: () => cut || req.socket.destroyed,
         };
@@ -1107,7 +1136,8 @@ export class FakeRedu {
         const b = c.body;
         if (!b || typeof b !== "object" || Array.isArray(b)) return this.validationError(c.send, "Expected object, received undefined");
         // free (a boolean) asks for the account's free sandbox, or for a paid one
-        const known = new Set(["template", "snapshot", "name", "timeout_s", "env", "public", "egress", "vcpus", "memory_mb", "disk_gb", "network_id", "volumes", "idle_pause_s", "secrets", "free", ...(this.spendCaps ? ["max_spend"] : [])]);
+        // exec: the create's first command (the API of 3 Dec 2026), the exec route's own body
+        const known = new Set(["template", "snapshot", "name", "timeout_s", "env", "public", "egress", "vcpus", "memory_mb", "disk_gb", "network_id", "volumes", "idle_pause_s", "secrets", "free", "exec", ...(this.spendCaps ? ["max_spend"] : [])]);
         const unknown = Object.keys(b).filter((k) => !known.has(k));
         if (unknown.length) return this.validationError(c.send, `Unrecognized key(s) in object: ${unknown.map((k) => `'${k}'`).join(", ")}`);
         const body = b as Record<string, unknown>;
@@ -1116,6 +1146,11 @@ export class FakeRedu {
         }
         if (body.template !== undefined && (typeof body.template !== "string" || body.template.trim().length === 0)) {
             return this.validationError(c.send, "String must contain at least 1 character(s)", ["template"]);
+        }
+        // exec: the exec route's own body (execSandboxSchema: strict, one form, timeout_ms 1000 to 30000)
+        if (body.exec !== undefined) {
+            const issue = commandIssue(body.exec);
+            if (issue) return this.validationError(c.send, issue, ["exec"]);
         }
         if (body.snapshot !== undefined && (typeof body.snapshot !== "string" || !UUID.test(body.snapshot))) {
             return this.validationError(c.send, "snapshot is a snapshot id (see GET /v1/sandboxes/snapshots)", ["snapshot"]);
@@ -1163,6 +1198,14 @@ export class FakeRedu {
         }
         // volumes only while they are on, before anything is started
         if (volumes && !this.volumesOffered) return c.answer(ANSWERS.VOLUMES_UNAVAILABLE);
+        // a first command: an API key needs what POST /v1/sandboxes/:id/exec needs (sandbox:exec or sandbox:*); a session
+        // passes; nothing is started on a refusal
+        if (body.exec !== undefined && c.scopes && !c.scopes.includes("sandbox:*") && !c.scopes.includes("sandbox:exec")) {
+            return c.send(403, { error: {
+                code: "insufficient_scope", message: "This API key lacks the 'sandbox:exec' scope required for this request.",
+                required_scope: "sandbox:exec", granted_scopes: c.scopes, hint: EXEC_SCOPE_HINT,
+            } });
+        }
         const networkId = typeof body.network_id === "string" ? body.network_id.toLowerCase() : undefined;
         let egress: FakeEgress | undefined;
         if (body.egress !== undefined) {
@@ -1269,14 +1312,35 @@ export class FakeRedu {
             const failure = this.nextCreateFailure ?? volumeFailure ?? (template ? undefined : ANSWERS.SANDBOX_TEMPLATE_NOT_FOUND);
             this.nextCreateFailure = null;
             const w: Workflow = { project: c.who.project, reads, ...(failure ? { failure } : {}) };
-            if (!failure) w.onDone = () => { w.value = this.shown(this.rows.get(make().id)!); };
+            if (!failure) w.onDone = () => { const made = make(); w.value = { ...this.shown(this.rows.get(made.id)!), ...this.createExec(body.exec, made.id) }; };
             this.workflow(wf, w);
             return c.send(202, pending(wf, `GET ${requestPath(wf)} answers 201 with the sandbox once it is running, or why the create failed. The sandbox also shows up in GET /v1/sandboxes when it is ready.`));
         }
         if (!template) return c.answer(ANSWERS.SANDBOX_TEMPLATE_NOT_FOUND);
         if (volumeFailure) return c.answer(volumeFailure);
         const s = make();
-        c.send(201, this.shown(this.rows.get(s.id)!));
+        const direct = this.directFor?.(s.id) ?? null;
+        c.send(201, { ...this.shown(this.rows.get(s.id)!), ...(direct ? { direct } : {}), ...this.createExec(body.exec, s.id) });
+    }
+
+    /**
+     * What a create's 201 says of its first command (the API of 3 Dec 2026): { exec: result } as POST .../exec answers
+     * 200, or { exec: { error: { code, message, hint } } } in the exec route's words with the create's hint
+     * (nextCreateExec), nothing for a create without one, or nothing at all when nextCreateExec is "missing".
+     */
+    private createExec(asked: unknown, sandboxId: string): { exec?: unknown } {
+        if (asked === undefined) return {};
+        const step = this.nextCreateExec;
+        this.nextCreateExec = null;
+        this.createExecsRun++;
+        if (step === "missing") return {};
+        if (step && "answer" in step) {
+            const a = step.answer;
+            return { exec: { error: { code: a.code, message: a.message, hint: `The sandbox was made. POST /v1/sandboxes/${sandboxId}/exec runs a command in it.` } } };
+        }
+        const b = asked as Record<string, unknown>;
+        const command = Array.isArray(b.argv) ? (b.argv as string[]).join(" ") : String(b.command);
+        return { exec: { exit_code: 0, signal: null, stdout: `ran: ${command}\n`, stderr: "", stdout_truncated: false, stderr_truncated: false, duration_ms: 12.5, ...(step?.result ?? {}) } };
     }
 
     private postExec(c: Ctx, id: string): void {
@@ -1559,7 +1623,7 @@ export class FakeRedu {
                 r.sandbox.max_expires_at = null;
                 return { ...this.shown(r), max_expires_at: null, previous_expires_at: before, capped: false, extended: before !== null };
             }
-            // the sandbox service's _extend: the later of the current end and min(now + timeout_s, began + its longest
+            // as the API extends it: the later of the current end and min(now + timeout_s, began + its longest
             // life), with no latest end where the account has no longest life
             const began = Date.parse(r.sandbox.created_at);
             const max = policy.maxLifetimeS === null ? Infinity : began + policy.maxLifetimeS * 1000;
@@ -2658,6 +2722,8 @@ export class FakeRedu {
 
 interface Ctx {
     who: Account;
+    /** The API key's scopes, or null for a signed-in session (never scope-gated). */
+    scopes: string[] | null;
     body: unknown;
     send: (status: number, json?: unknown, headers?: Record<string, string>) => void;
     /** A JSON answer written as the text given (the audit log's records go in as their own text). */
@@ -2670,6 +2736,35 @@ interface Ctx {
     range: string | null;
     /** The client went away (it cut the request) before its answer. */
     gone: () => boolean;
+}
+
+/** The create's hint for a key without the exec scope (sandboxController.ts EXEC_SCOPE_HINT). */
+const EXEC_SCOPE_HINT = "A create's command (exec) runs as POST /v1/sandboxes/{id}/exec runs one, so an API key needs that route's scope for it: "
+    + "use a key granted 'sandbox:exec' (or 'sandbox:*') beside its create scope, or create the sandbox without exec and run the command "
+    + "later with a key that may. Nothing was created.";
+
+/** Why a command's body is refused as execSandboxSchema refuses it (strict, one form, timeout_ms 1000 to 30000), or null. */
+function commandIssue(v: unknown): string | null {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return "Expected object, received " + (Array.isArray(v) ? "array" : typeof v);
+    const b = v as Record<string, unknown>;
+    const extra = Object.keys(b).filter((k) => !["argv", "command", "env", "cwd", "stdin", "timeout_ms"].includes(k));
+    if (extra.length) return `Unrecognized key(s) in object: ${extra.map((k) => `'${k}'`).join(", ")}`;
+    if ((b.argv === undefined) === (b.command === undefined)) {
+        return "Send either argv (a program and its arguments) or command (run by /bin/sh -c), not both";
+    }
+    if (b.timeout_ms !== undefined && (typeof b.timeout_ms !== "number" || !Number.isInteger(b.timeout_ms) || b.timeout_ms < 1000 || b.timeout_ms > 30000)) {
+        return "timeout_ms is a whole number from 1000 to 30000";
+    }
+    return null;
+}
+
+/** The sandbox scope a route asks besides sandbox:*, for the routes the fake models it on (null: sandbox:* only). */
+function ownScopeOf(method: string, path: string): string | null {
+    const p = path.replace(/\/$/, "");
+    if (method === "POST" && p === "/v1/sandboxes") return "sandbox:create";
+    if (method === "POST" && /^\/v1\/sandboxes\/[^/]+\/exec$/.test(p)) return "sandbox:exec";
+    if (method === "GET" && /^\/v1\/sandboxes\/requests\/[^/]+$/.test(p)) return "sandbox:request";
+    return null;
 }
 
 /** What the stop found, with its note. */

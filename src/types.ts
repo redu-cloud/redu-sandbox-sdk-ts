@@ -3,9 +3,12 @@
  * fork and egress rules from the API of 20 Nov 2026; sizes, private networks, resize and the audit log from the API of
  * 21 Nov 2026; a running sandbox's egress change, volumes at create, the resize range and the storage prices from the
  * later API of 21 Nov 2026; sandboxes with no end, the free sandbox and its own longest life, the limits' no_end,
- * max_lifetime_s and free_sandbox, and the end reason "lost" from the API of 1 Dec 2026). The limits in these comments
- * are the server's; it checks them, this client does not repeat the checks.
+ * max_lifetime_s and free_sandbox, and the end reason "lost" from the API of 1 Dec 2026; a create's first command,
+ * `exec`, from the API of 3 Dec 2026). The limits in these comments are the server's; it checks them, this client does
+ * not repeat the checks.
  */
+
+import type { RedusError } from "./errors.js";
 
 /** A template, as GET /v1/sandboxes/templates answers it: the size every sandbox made from it gets. */
 export interface Template {
@@ -183,6 +186,50 @@ export interface Sandbox {
      * lives at most 30 days after its create, and keeps its size. Absent on any other.
      */
     free?: true;
+    /**
+     * Its direct command endpoint (direct commands, 2 Dec 2026): a sandbox created on a network of your own may take
+     * commands straight from your other sandboxes there, at `address` with `token` as its bearer, instead of through
+     * the API. Only in its create's answer (never in a read, nor in a replay of an Idempotency-Key), and only to an API
+     * key that may run commands (sandbox:exec or sandbox:*), never to a signed-in session. Its `token` is a credential:
+     * this client keeps it in memory for exec() (the Redu option `direct`), never logs it and never sends it to the API,
+     * and leaves it on the sandbox as a property that is not enumerable (JSON.stringify, a spread and console.log leave
+     * it out).
+     */
+    direct?: SandboxDirect;
+    /**
+     * A create's FIRST COMMAND (create's `exec`), when it ran to its end: its result, the ExecResult exec() resolves
+     * with (exit_code, signal, stdout, stderr and the rest; a non-zero exit_code is a result, as with exec()). Only on
+     * the sandbox create() answers, or a create's request read. Absent when no command was asked, and when it did not
+     * run or its result is not known: then `execError` says so. Needs the API of 3 Dec 2026.
+     */
+    exec?: ExecResult;
+    /**
+     * A create's first command that did not run, or whose result is not known: the RedusError exec() would throw for it,
+     * EXPOSED here instead of thrown, because the sandbox WAS made (a thrown create would lose it). `code`, `message`
+     * and `hint` are redu's; `ran` says whether running the command again is safe, as on exec()'s errors:
+     *   - "no" (exec_not_started, sandbox_not_running, sandbox_busy, denied_by_sandbox_rules): nothing ran; run it with
+     *     exec(sandbox.id, ...) once the hint's reason is gone;
+     *   - "yes" (exec_result_lost): it ran and its result was lost: check its effects before running it again;
+     *   - "unknown" (exec_outcome_unknown, any other code, or an answer that says nothing of it): it may have run, or may
+     *     still be running: check its effects first.
+     * `status` is the create's own (201), `method` and `path` the create's; it carries no `idempotencyKey` (an exec()
+     * key would not find the create's command). Never create the sandbox again for its command: that makes a second
+     * one. Absent when the command ran to its end (`exec`), or none was asked.
+     */
+    execError?: RedusError;
+}
+
+/** A sandbox's direct command endpoint (Sandbox.direct). */
+export interface SandboxDirect {
+    /** "<IPv4>:<port>" on the sandbox's private network. */
+    address: string;
+    /** A credential: the bearer token of the sandbox's own command endpoint. */
+    token: string;
+    /**
+     * What the token may do, when it may do more than run commands: "exec" and "pause" or "resume" or both (an API key
+     * with sandbox:pause or sandbox:resume). Absent: commands only. pause() and resume() then go to the endpoint first.
+     */
+    ops?: Array<"exec" | "pause" | "resume">;
 }
 
 /** What an egress rule, or the default, does with a connection: "allow" or "deny". */
@@ -487,11 +534,13 @@ export type SandboxStateAction = "pause" | "resume" | "suspend";
 
 /**
  * POST /v1/sandboxes/{id}/pause, /resume or /suspend's answer (SandboxStateResult).
- *  - paused: its CPUs stop and it keeps its memory; billed for that memory, never for CPU; runs no commands.
- *  - suspended: its memory and disk are saved to disk and its memory freed; no memory charge; its next command or a
- *    resume brings it back.
+ *  - paused: its CPUs stop and it keeps its memory; runs no commands.
+ *  - suspended: its memory and disk are saved to disk and its memory freed; its next command or a resume brings it
+ *    back.
  *  - running: it runs again (a resume).
- * A paused or suspended sandbox is still deleted at its expires_at and still counts against the account's limits.
+ * A paused or suspended sandbox costs storage only: its memory at the storage rate, never CPU or memory by the hour
+ * (SandboxPrice.paused_or_suspended_per_hour). It is still deleted at its expires_at and still counts against the
+ * account's limits.
  */
 export interface SandboxStateResult {
     id: string;
@@ -501,8 +550,10 @@ export interface SandboxStateResult {
     already?: true;
     /** A resume of a suspended sandbox: it came back from disk. */
     from?: "disk";
-    /** When it is deleted by itself; null: no end. */
+    /** When it is deleted by itself; null: no end. On a direct pause or resume: as this client last saw it. */
     expires_at: string | null;
+    /** "direct": done at the sandbox's own endpoint, straight from this client (not through the API). */
+    via?: "direct";
 }
 
 /**
@@ -597,7 +648,8 @@ export interface CreateSandboxOptions {
     egress?: EgressPolicy;
     /**
      * Seconds without activity (no command, file transfer or connection) before the sandbox is paused by itself, 0 to
-     * 86400; 0 never pauses it. A paused sandbox is billed for its memory only, and resumes on its next command.
+     * 86400; 0 never pauses it. A paused sandbox costs storage only (its memory at the storage rate, never CPU or
+     * memory by the hour), and resumes on its next command.
      */
     idle_pause_s?: number;
     /**
@@ -630,6 +682,17 @@ export interface CreateSandboxOptions {
      * its hours (`free_sandbox`). An API from before it refuses the field (400 validation_error).
      */
     free?: boolean;
+    /**
+     * The sandbox's FIRST COMMAND, run once it is made, in the same call: the body and rules of exec() (exactly one of
+     * argv and command; env, cwd, stdin, timeout_ms 1000 to 30000). The sandbox create() answers then carries what
+     * became of it: `exec`, its result as exec() resolves with it, or `execError`, the error exec() would throw, given
+     * instead of thrown since the sandbox was made (see Sandbox.execError). A command that did not run never fails the
+     * create, and this client never runs it again by itself. An API key needs sandbox:exec or sandbox:* beside its create
+     * scope: 403 insufficient_scope otherwise, and nothing is made. A create answered 202 runs it once the sandbox is
+     * made, and the request's read carries it. The whole create body is at most 100 KB: send a larger command with
+     * exec(). Needs the API of 3 Dec 2026; an API from before refuses the field (400 validation_error).
+     */
+    exec?: ExecInput;
 }
 
 /** POST /v1/sandboxes/:id/exec: exactly one of argv and command. */

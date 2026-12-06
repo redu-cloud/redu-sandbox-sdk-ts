@@ -1,6 +1,7 @@
 import { RedusError, type Ran } from "./errors.js";
 import { Transport, isNoAnswer, sleep, type HttpAnswer, type RequestOptions } from "./http.js";
 import { auditEventTexts } from "./auditChain.js";
+import { DirectCommands, parseDirect } from "./direct.js";
 import type {
     AuditEntry, AuditEvent, AuditLogPage, Command, CommandEnd, CommandInput, CommandOutput, CommandSignal,
     CreateSandboxInput, EgressChanged, EgressEvent, EgressLogPage, EgressPolicy, ExecInput, ExecResult, ExtendedSandbox, FileRange, ForkSandboxInput,
@@ -311,13 +312,25 @@ export interface ExecOptions {
     maxAttempts?: number;
 }
 
-/** A command's result, with the key it ran under and how many requests it took. */
-export type ExecOutcome = ExecResult & { idempotency_key: string; attempts: number };
+/**
+ * A command's result, with the key it ran under and how many requests it took. `direct: true`: it was sent straight to
+ * the sandbox's own endpoint (direct commands: direct.ts), which takes no key, so `idempotency_key` is "" then.
+ */
+export type ExecOutcome = ExecResult & { idempotency_key: string; attempts: number; direct?: true };
 
 /** The codes of a command's run that say it ran nothing and that stay its key's answer. */
 const RAN_NOTHING_KEY_BOUND = new Set(["exec_not_started", "sandbox_busy"]);
 /** Codes that only a command's own run answers with (the sandbox service's own refusals), never the route before it. */
 const RUN_OUTCOME_RAN_NOTHING = new Set(["exec_not_started", "sandbox_busy", "sandbox_not_running"]);
+/**
+ * A create's first command's error codes (its 201's exec.error.code, the API of 3 Dec 2026) and whether the command
+ * ran, as exec()'s errors say it: these four ran nothing, exec_result_lost ran, exec_outcome_unknown may have. Any other
+ * code is "unknown" (Sandboxes.withExec): never "no" unless redu said so.
+ */
+const CREATE_EXEC_RAN: Readonly<Record<string, Ran>> = {
+    exec_not_started: "no", sandbox_not_running: "no", sandbox_busy: "no", denied_by_sandbox_rules: "no",
+    exec_result_lost: "yes", exec_outcome_unknown: "unknown",
+};
 
 function newKey(): string {
     const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
@@ -386,7 +399,7 @@ function concat(parts: Uint8Array[]): Uint8Array {
 
 /**
  * A read refused 429 sandbox_busy: too many of the account's commands are running or being waited on at once (a read
- * with wait_ms counts as one; the sandbox service's api.md "Background commands"), and redu's hint is to retry in a moment. A read
+ * with wait_ms counts as one; the API's "Background commands"), and redu's hint is to retry in a moment. A read
  * changes nothing, so it is read again, as an answer that never came is.
  */
 const isBusyRead = (e: RedusError): boolean => e.status === 429 && e.code === "sandbox_busy";
@@ -441,7 +454,11 @@ function secretsBody(secrets: unknown, what: string): Array<{ name: string; valu
 const SIGNALS: ReadonlySet<string> = new Set(["TERM", "KILL", "INT", "HUP", "QUIT", "USR1", "USR2"]);
 
 export class Sandboxes {
-    constructor(private readonly t: Transport) {}
+    /**
+     * `direct`: the sandboxes' direct command endpoints this client keeps (direct.ts), from create() to delete(). Left
+     * out: none, every command through the API.
+     */
+    constructor(private readonly t: Transport, private readonly direct: DirectCommands = new DirectCommands(false, t.o.requestTimeoutMs)) {}
 
     private get poll(): number {
         return this.t.o.pollIntervalMs;
@@ -524,6 +541,13 @@ export class Sandboxes {
      *
      * Not repeated by this client on a lost answer: the create may still be running, and a second one makes a second
      * sandbox (list() shows the first once it is ready). See CreateOptions.idempotencyKey.
+     *
+     * `exec` (the API of 3 Dec 2026) runs the sandbox's first command once it is made, in the same call: exec()'s body,
+     * checked as exec() checks it before sending. The sandbox answered then carries `exec`, the command's result as
+     * exec() resolves with it, or `execError`, the RedusError exec() would throw for it (with `ran`), EXPOSED and never
+     * thrown, since the sandbox was made: a command that did not run never fails the create, and is never run again by
+     * this client. A key without sandbox:exec (or sandbox:*) is refused the whole create: 403 insufficient_scope, thrown,
+     * nothing made.
      */
     create(input: CreateSandboxInput, opts?: CreateOptions & { wait?: true }): Promise<Sandbox>;
     create(input: CreateSandboxInput, opts: CreateOptions & { wait: false }): Promise<Sandbox | PendingRequest>;
@@ -561,17 +585,82 @@ export class Sandboxes {
         if (input.idle_pause_s !== undefined) body.idle_pause_s = input.idle_pause_s;
         if (input.secrets !== undefined) body.secrets = secretsBody(input.secrets, "secrets");
         if (input.free !== undefined) body.free = input.free;
+        // its first command: exec()'s own body and checks (exactly one of argv and command), refused before sending
+        const asked = input.exec !== undefined;
+        if (asked) body.exec = commandBody(input.exec!, "create's exec");
         const path = "/v1/sandboxes";
         const a = await this.t.request("POST", path, {
             body, ...(opts.idempotencyKey ? { headers: { "idempotency-key": opts.idempotencyKey } } : {}),
         });
-        if (a.status === 201 && isObj(a.body) && typeof a.body.id === "string") return a.body as unknown as Sandbox;
+        if (a.status === 201 && isObj(a.body) && typeof a.body.id === "string") return this.withExec(this.withDirect(a.body as unknown as Sandbox), asked);
         if (a.status === 202 && isPending(a.body)) {
             if (opts.wait === false) return a.body;
             const s = await this.waitForRequest(a.body.workflow_id, opts.waitTimeoutMs);
-            if (s.done && s.kind === "create") return s.sandbox;
+            if (s.done && s.kind === "create") return this.withExec(s.sandbox, asked);
         }
         throw unexpected(a, "POST", path, "the create");
+    }
+
+    /**
+     * A created sandbox's first command (create's `exec`) as this client gives it: `exec` when it ran to its end (the
+     * ExecResult exec() resolves with), else `execError`, the RedusError exec() would throw for it, EXPOSED and never
+     * thrown, since the sandbox was made. redu answers `exec` as the result, or as { error: { code, message, hint } }:
+     * the error's `ran` is read from its code (CREATE_EXEC_RAN; any other code may have run). `asked`: the create carried
+     * one, so a sandbox that says nothing of it is not known (ran "unknown"), never "did not run". A sandbox read once
+     * already (getRequest gave it) is left as it is.
+     */
+    private withExec(s: Sandbox, asked: boolean): Sandbox {
+        if (s.execError !== undefined) return s;
+        const raw = (s as { exec?: unknown }).exec;
+        const path = "/v1/sandboxes";
+        const failed = (init: { code: string; message: string; hint?: string | undefined; ran: Ran; details?: unknown }): Sandbox => {
+            delete (s as { exec?: unknown }).exec;
+            s.execError = new RedusError({ status: 201, method: "POST", path, ...init });
+            return s;
+        };
+        if (raw === undefined) {
+            if (!asked) return s;
+            return failed({
+                code: "unexpected_answer", ran: "unknown",
+                message: "redu answered the create without what became of its first command.",
+                hint: "The sandbox was made. The command may have run: check its effects with exec() before running it again.",
+            });
+        }
+        if (isObj(raw) && raw.error !== undefined) {
+            const e = isObj(raw.error) ? raw.error : {};
+            const code = typeof e.code === "string" && e.code.length > 0 ? e.code : "unexpected_answer";
+            const { code: _code, message, hint, ...rest } = e;
+            return failed({
+                code, ran: Object.prototype.hasOwnProperty.call(CREATE_EXEC_RAN, code) ? CREATE_EXEC_RAN[code]! : "unknown",
+                message: typeof message === "string" ? message : "The sandbox was made, and its first command did not end as asked.",
+                hint: typeof hint === "string" ? hint : undefined,
+                ...(Object.keys(rest).length ? { details: rest } : {}),
+            });
+        }
+        // its result, as exec() resolves with it
+        if (isObj(raw) && "exit_code" in raw) return s;
+        return failed({
+            code: "unexpected_answer", ran: "unknown", details: raw,
+            message: "redu answered the create's first command with a body this client does not recognise.",
+            hint: "The sandbox was made. The command may have run: check its effects with exec() before running it again.",
+        });
+    }
+
+    /**
+     * A created sandbox with its direct command endpoint, when its create answered one (direct.ts): kept for its
+     * commands (in memory only), and left on the sandbox as `direct`, NOT ENUMERABLE, so JSON.stringify, a spread and
+     * console.log leave the token out unless it is asked for by name. An answer that is not an endpoint is dropped.
+     */
+    private withDirect(s: Sandbox): Sandbox {
+        const raw = (s as { direct?: unknown }).direct;
+        if (raw === undefined) return s;
+        const d = parseDirect(raw);
+        delete (s as { direct?: unknown }).direct;
+        if (d) {
+            this.direct.remember(s.id, d, (s as { expires_at?: string | null }).expires_at ?? null);
+            Object.defineProperty(s, "direct", { value: d, enumerable: false, writable: false, configurable: true });
+        }
+        return s;
     }
 
     /**
@@ -592,6 +681,12 @@ export class Sandboxes {
     async exec(id: string, input: ExecInput, opts: ExecOptions = {}): Promise<ExecOutcome> {
         const path = `/v1/sandboxes/${seg(id, "id")}/exec`;
         const body = commandBody(input, "exec");
+        // Straight to the sandbox when this client created it with a direct endpoint (direct.ts), unless the caller gave
+        // a key (only the API keeps one); "api" when nothing ran there, and the API runs it below.
+        if (opts.idempotencyKey === undefined && this.direct.has(id)) {
+            const r = await this.direct.exec(id, body, path);
+            if (r.kind === "ran") return { ...r.result, idempotency_key: "", attempts: r.attempts, direct: true };
+        }
         return this.keyed(path, body, opts, "the command", "exec", (a) =>
             a.status === 200 && isObj(a.body) && "exit_code" in a.body ? a.body as unknown as ExecResult : undefined);
     }
@@ -688,6 +783,8 @@ export class Sandboxes {
     delete(id: string, opts?: WaitOptions): Promise<void | PendingRequest>;
     async delete(id: string, opts: WaitOptions = {}): Promise<void | PendingRequest> {
         const path = `/v1/sandboxes/${seg(id, "id")}`;
+        // its direct endpoint forgotten first: none of its commands goes there again
+        this.direct.forget(id);
         // No body: the API refuses any field.
         const a = await this.t.request("DELETE", path);
         if (a.status === 204) return;
@@ -868,11 +965,17 @@ export class Sandboxes {
         const a = await this.t.request("POST", path, {
             body: { timeout_s: timeoutS }, ...(opts.idempotencyKey ? { headers: { "idempotency-key": opts.idempotencyKey } } : {}),
         });
-        if (a.status === 200 && isObj(a.body) && typeof a.body.id === "string") return a.body as unknown as ExtendedSandbox;
+        if (a.status === 200 && isObj(a.body) && typeof a.body.id === "string") {
+            this.direct.sawExpiresAt(id, a.body.expires_at);
+            return a.body as unknown as ExtendedSandbox;
+        }
         if (a.status === 202 && isPending(a.body)) {
             if (opts.wait === false) return a.body;
             const s = await this.waitForRequest(a.body.workflow_id, opts.waitTimeoutMs);
-            if (s.done && s.kind === "extend") return s.sandbox;
+            if (s.done && s.kind === "extend") {
+                this.direct.sawExpiresAt(id, (s.sandbox as { expires_at?: unknown }).expires_at);
+                return s.sandbox;
+            }
         }
         throw unexpected(a, "POST", path, "the extend");
     }
@@ -881,10 +984,12 @@ export class Sandboxes {
 
     /**
      * POST /v1/sandboxes/{id}/pause: its CPUs stop and it keeps its memory, so everything in it carries on as it was
-     * after resume. While paused it runs no commands (409 sandbox_not_running) and its public names do not answer; it is
-     * billed for its memory as while it runs, never for CPU, and is still deleted at its expires_at. Pausing a paused
-     * sandbox answers `already: true`. 409 sandbox_suspended (a suspended sandbox cannot be paused), 409
-     * sandbox_state_busy while another pause, suspend or resume of it runs.
+     * after resume. While paused it runs no commands (409 sandbox_not_running) and its public names do not answer. It
+     * costs storage only, as a suspended sandbox does: its memory at the storage rate (its template's
+     * `price.paused_or_suspended_per_hour`), never CPU or memory by the hour. It is still deleted at its expires_at.
+     * Pausing a paused sandbox answers `already: true`. 409 sandbox_suspended (a suspended sandbox cannot be paused),
+     * 409 sandbox_state_busy while another pause, suspend or resume of it runs. Done at the sandbox's own endpoint (`via:
+     * "direct"`), the sandbox still reads `running` in get() and list() until it is resumed or paused through the API.
      */
     pause(id: string, opts?: WaitOptions & { wait?: true }): Promise<SandboxStateResult>;
     pause(id: string, opts: WaitOptions & { wait: false }): Promise<SandboxStateResult | PendingRequest>;
@@ -895,9 +1000,10 @@ export class Sandboxes {
 
     /**
      * POST /v1/sandboxes/{id}/resume: a paused or suspended sandbox runs again as it was (`from: "disk"` after a
-     * suspend); its names answer again and it is billed for its memory again, and for CPU while busy. Resuming a running
-     * sandbox answers `already: true`. 409 sandbox_resume_unavailable: no room right now, it stays suspended with its
-     * memory and files (try again in a few minutes). Needs an account that can pay, as a create does (402 otherwise).
+     * suspend); its names answer again, and it is billed again as a running sandbox: its memory by the hour, and its
+     * CPU while busy (paused or suspended, it cost storage only). Resuming a running sandbox answers `already: true`.
+     * 409 sandbox_resume_unavailable: no room right now, it stays suspended with its memory and files (try again in a
+     * few minutes). Needs an account that can pay, as a create does (402 otherwise).
      */
     resume(id: string, opts?: WaitOptions & { wait?: true }): Promise<SandboxStateResult>;
     resume(id: string, opts: WaitOptions & { wait: false }): Promise<SandboxStateResult | PendingRequest>;
@@ -907,11 +1013,12 @@ export class Sandboxes {
     }
 
     /**
-     * POST /v1/sandboxes/{id}/suspend: its memory and disk are saved and its memory freed, so it is not billed for memory
-     * while suspended. Its programs stop and its names do not answer until resume, or its next command (which resumes it
-     * first). It still counts against the account's limits and is still deleted at its expires_at. 409
-     * sandbox_cannot_suspend while a command or file transfer runs in it, or a moment after its create (try again in a
-     * minute; if it keeps answering this, pause it instead).
+     * POST /v1/sandboxes/{id}/suspend: its memory and disk are saved and its memory freed. While suspended it costs
+     * storage only, as a paused sandbox does: its memory at the storage rate, never CPU or memory by the hour. Its
+     * programs stop and its names do not answer until resume, or its next command (which resumes it first). It still
+     * counts against the account's limits and is still deleted at its expires_at. 409 sandbox_cannot_suspend while a
+     * command or file transfer runs in it, or a moment after its create (try again in a minute; if it keeps answering
+     * this, pause it instead).
      */
     suspend(id: string, opts?: WaitOptions & { wait?: true }): Promise<SandboxStateResult>;
     suspend(id: string, opts: WaitOptions & { wait: false }): Promise<SandboxStateResult | PendingRequest>;
@@ -924,17 +1031,28 @@ export class Sandboxes {
      * The three state changes. No body, and never an Idempotency-Key: redu keys its replay cache on the credential and
      * the key whatever the route, so a reused key would replay a pause's answer for a resume. Not repeated by the client
      * on a lost answer: calling again is safe (a sandbox already in the state answers `already: true`).
+     * A pause or a resume goes to the sandbox's own endpoint first when its create gave this client a token that may do
+     * it (direct.ts, DIRECT PAUSE AND RESUME): answered there, the API's result with `via: "direct"`; anything else, the
+     * API, which runs every check.
      */
     private async changeState(id: string, action: SandboxStateAction, opts: WaitOptions): Promise<SandboxStateResult | PendingRequest> {
         const path = `/v1/sandboxes/${seg(id, "id")}/${action}`;
+        if (action !== "suspend" && this.direct.hasState(id, action)) {
+            const r = await this.direct.changeState(id, action);
+            if (r.kind === "done") return r.result;
+        }
         const a = await this.t.request("POST", path);
         if (a.status === 200 && isObj(a.body) && typeof a.body.status === "string" && typeof a.body.action === "string") {
+            this.direct.sawExpiresAt(id, a.body.expires_at);
             return a.body as unknown as SandboxStateResult;
         }
         if (a.status === 202 && isPending(a.body)) {
             if (opts.wait === false) return a.body;
             const s = await this.waitForRequest(a.body.workflow_id, opts.waitTimeoutMs);
-            if (s.done && s.kind === "state") return s.state;
+            if (s.done && s.kind === "state") {
+                this.direct.sawExpiresAt(id, s.state.expires_at);
+                return s.state;
+            }
         }
         throw unexpected(a, "POST", path, `the ${action}`);
     }
@@ -1791,7 +1909,8 @@ export class Sandboxes {
         }
         if (a.status === 202 && isPending(a.body)) return { done: false, kind, workflow_id: workflowId, message: a.body.message };
         if (a.status === 201 && kind === "create" && isObj(a.body) && typeof a.body.id === "string") {
-            return { done: true, kind, workflow_id: workflowId, sandbox: a.body as unknown as Sandbox };
+            // a create that carried a first command: its outcome as create() gives it (exec, or execError)
+            return { done: true, kind, workflow_id: workflowId, sandbox: this.withExec(a.body as unknown as Sandbox, false) };
         }
         if (a.status === 201 && kind === "add_public_name" && isObj(a.body) && typeof a.body.domain === "string") {
             return { done: true, kind, workflow_id: workflowId, name: a.body as unknown as PublicName };
